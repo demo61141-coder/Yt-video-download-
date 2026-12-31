@@ -1,4 +1,4 @@
-"""YouTube ভিডিও ডাউনলোডার ও স্প্লিটার (Background Process + Streamlit + yt-dlp + ffmpeg)।"""
+"""YouTube ভিডিও ডাউনলোডার ও স্প্লিটার — সুপার-ফাস্ট ভার্সন (Streamlit + yt-dlp + ffmpeg)।"""
 
 import io
 import json
@@ -7,6 +7,7 @@ import re
 import signal
 import stat
 import subprocess
+import sys
 import time
 import zipfile
 from pathlib import Path
@@ -21,8 +22,12 @@ COOKIES_FILE = WORKDIR / "yt_cookies.txt"
 DENO_BIN = WORKDIR / "deno"
 OUT_DIR = WORKDIR / "downloads"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
+RAW_DIR = WORKDIR / "raw"
+RAW_DIR.mkdir(parents=True, exist_ok=True)
 STATE_FILE = WORKDIR / "dl_state.json"
 LOG_FILE = WORKDIR / "dl.log"
+RUNNER_FILE = WORKDIR / "dl_runner.py"
+JOB_FILE = WORKDIR / "dl_job.json"
 
 QUALITIES = {
     "240p (সবচেয়ে ছোট ফাইল)": "240",
@@ -31,6 +36,102 @@ QUALITIES = {
     "1080p (Full HD)": "1080",
     "শুধু অডিও (MP3)": "audio",
 }
+
+
+# ---------- background runner script ----------
+
+RUNNER_CODE = r'''
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+job = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+raw_dir = Path(job["raw_dir"])
+out_dir = Path(job["out_dir"])
+base_name = job["base_name"]
+quality_code = job["quality_code"]
+start_sec = job.get("start_sec")
+end_sec = job.get("end_sec")
+
+for d in (raw_dir, out_dir):
+    for f in d.glob("*"):
+        try:
+            f.unlink()
+        except Exception:
+            pass
+
+raw_tmpl = str(raw_dir / "source.%(ext)s")
+yt_cmd = [
+    "yt-dlp", "--no-playlist", "--force-ipv4", "--newline",
+    "-N", "4",
+    "--js-runtimes", f"deno:{job['deno']}",
+    "--remote-components", "ejs:github",
+    "-o", raw_tmpl,
+]
+if job.get("cookies") and Path(job["cookies"]).exists():
+    yt_cmd += ["--cookies", job["cookies"]]
+
+if quality_code == "audio":
+    yt_cmd += ["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "192K"]
+else:
+    h = int(quality_code)
+    yt_cmd += [
+        "-f",
+        f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/"
+        f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best",
+        "--merge-output-format", "mp4",
+    ]
+
+yt_cmd.append(job["url"])
+
+print("=== ধাপ ১/২: ফুল স্পিডে ভিডিও ডাউনলোড হচ্ছে ===", flush=True)
+res = subprocess.run(yt_cmd)
+if res.returncode != 0:
+    print("ERROR: yt-dlp ডাউনলোড ব্যর্থ হয়েছে।", flush=True)
+    sys.exit(res.returncode)
+
+raw_files = sorted(
+    [p for p in raw_dir.glob("source.*") if not p.name.endswith((".part", ".ytdl"))],
+    key=lambda p: p.stat().st_size,
+    reverse=True,
+)
+if not raw_files:
+    print("ERROR: ডাউনলোড করা ফাইল পাওয়া যায়নি।", flush=True)
+    sys.exit(1)
+
+src_file = raw_files[0]
+ext = src_file.suffix or (".mp3" if quality_code == "audio" else ".mp4")
+final_file = out_dir / f"{base_name}{ext}"
+
+if start_sec is not None or end_sec is not None:
+    print("=== ধাপ ২/২: ২ সেকেন্ডে ভিডিও কাটা হচ্ছে (Copy Mode) ===", flush=True)
+    ff_cmd = ["ffmpeg", "-hide_banner", "-y", "-loglevel", "warning"]
+    if start_sec is not None and start_sec > 0:
+        ff_cmd += ["-ss", f"{start_sec:.2f}"]
+    ff_cmd += ["-i", str(src_file)]
+    if end_sec is not None:
+        dur = max(1.0, end_sec - (start_sec or 0.0))
+        ff_cmd += ["-t", f"{dur:.2f}"]
+    ff_cmd += ["-c", "copy", "-avoid_negative_ts", "make_zero"]
+    if ext.lower() == ".mp4":
+        ff_cmd += ["-movflags", "+faststart"]
+    ff_cmd.append(str(final_file))
+
+    ff_res = subprocess.run(ff_cmd)
+    try:
+        src_file.unlink()
+    except Exception:
+        pass
+    if ff_res.returncode != 0:
+        print("ERROR: ভিডিও কাটতে সমস্যা হয়েছে।", flush=True)
+        sys.exit(ff_res.returncode)
+else:
+    shutil.move(str(src_file), str(final_file))
+
+print(f"=== সম্পন্ন! ফাইল তৈরি: {final_file.name} ===", flush=True)
+'''
 
 
 # ---------- helpers ----------
@@ -120,11 +221,12 @@ def stop_download():
 
 
 def clear_old_downloads():
-    for f in OUT_DIR.glob("*"):
-        try:
-            f.unlink()
-        except Exception:
-            pass
+    for d in (OUT_DIR, RAW_DIR):
+        for f in d.glob("*"):
+            try:
+                f.unlink()
+            except Exception:
+                pass
 
 
 def find_ready_file() -> Path | None:
@@ -169,7 +271,7 @@ def probe_youtube(url: str, cookies_path: Path | None = None) -> dict:
     return {"title": title, "duration": duration, "thumbnail": thumb}
 
 
-def start_background_download(
+def start_fast_download(
     url: str,
     quality_code: str,
     start_sec: float | None,
@@ -181,40 +283,29 @@ def start_background_download(
     if running_pid():
         raise RuntimeError("একটি ডাউনলোড ইতিমধ্যে চলছে — আগে সেটি শেষ হতে দিন বা বাতিল করুন।")
 
-    clear_old_downloads()
     deno = ensure_deno()
     base_name = f"{safe_filename(title)}_{part_tag}_{quality_code}"
-    out_tmpl = str(OUT_DIR / f"{base_name}.%(ext)s")
 
-    cmd = [
-        "yt-dlp", "--no-playlist", "--force-ipv4", "--newline",
-        "--js-runtimes", f"deno:{deno}",
-        "--remote-components", "ejs:github",
-        "-o", out_tmpl,
-    ]
-    if cookies_path and cookies_path.exists():
-        cmd += ["--cookies", str(cookies_path)]
-
-    if quality_code == "audio":
-        cmd += ["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "192K"]
-    else:
-        h = int(quality_code)
-        cmd += [
-            "-f",
-            f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/"
-            f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best",
-            "--merge-output-format", "mp4",
-        ]
-
-    if start_sec is not None or end_sec is not None:
-        s = int(start_sec or 0)
-        e = int(end_sec) if end_sec is not None else "inf"
-        cmd += ["--download-sections", f"*{s}-{e}"]
-
-    cmd.append(url.strip())
+    RUNNER_FILE.write_text(RUNNER_CODE, encoding="utf-8")
+    JOB_FILE.write_text(json.dumps({
+        "url": url.strip(),
+        "quality_code": quality_code,
+        "start_sec": start_sec,
+        "end_sec": end_sec,
+        "base_name": base_name,
+        "raw_dir": str(RAW_DIR),
+        "out_dir": str(OUT_DIR),
+        "deno": str(deno),
+        "cookies": str(cookies_path) if (cookies_path and cookies_path.exists()) else "",
+    }), encoding="utf-8")
 
     log = open(LOG_FILE, "wb")
-    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    proc = subprocess.Popen(
+        [sys.executable, str(RUNNER_FILE), str(JOB_FILE)],
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
     STATE_FILE.write_text(json.dumps({
         "pid": proc.pid,
         "started_at": time.time(),
@@ -224,16 +315,16 @@ def start_background_download(
 
 # ---------- UI ----------
 
-st.set_page_config(page_title="YouTube ডাউনলোডার ও স্প্লিটার", page_icon="📥")
-st.title("📥 YouTube ডাউনলোডার (কোয়ালিটি + অর্ধেক কাটার সুবিধা)")
-st.caption("যেকোনো YouTube ভিডিও 240p–1080p বা MP3-তে পুরোটা অথবা ২ ভাগে ভাগ করে ডাউনলোড করুন।")
+st.set_page_config(page_title="YouTube ডাউনলোডার (সুপার-ফাস্ট)", page_icon="⚡")
+st.title("⚡ YouTube ডাউনলোডার ও স্প্লিটার")
+st.caption("ফুল স্পিডে ডাউনলোড এবং ২ সেকেন্ডে অর্ধেক কাটার সুবিধা।")
 
 pid = running_pid()
 state = read_state()
 
 if pid:
     elapsed = int(time.time() - state.get("started_at", time.time()))
-    st.info(f"⏳ ব্যাকগ্রাউন্ডে ডাউনলোড ও প্রসেস চলছে: **{state.get('label', '')}** ({elapsed // 60} মি. {elapsed % 60} সে.)")
+    st.info(f"⏳ ডাউনলোড ও প্রসেস চলছে: **{state.get('label', '')}** ({elapsed // 60} মি. {elapsed % 60} সে.)")
     c1, c2 = st.columns(2)
     if c1.button("↻ অবস্থা দেখুন", type="primary"):
         st.rerun()
@@ -246,7 +337,6 @@ if pid:
         st.code(tail)
     st.stop()
 
-# তৈরি হওয়া ফাইল থাকলে সবার উপরে দেখাবে
 ready_file = find_ready_file()
 if ready_file:
     size_mb = ready_file.stat().st_size / (1024 * 1024)
@@ -347,12 +437,12 @@ if info and yt_url:
         end_sec = e_min * 60.0
         part_tag = f"{int(s_min)}m_to_{int(e_min)}m"
 
-    if st.button("⚙️ ডাউনলোডের জন্য ফাইল তৈরি করুন", type="primary"):
+    if st.button("⚡ ডাউনলোডের জন্য ফাইল তৈরি করুন", type="primary"):
         if start_sec is not None and end_sec is not None and end_sec <= start_sec:
             st.error("শেষের সময় শুরুর সময়ের চেয়ে বড় হতে হবে।")
         else:
             try:
-                start_background_download(
+                start_fast_download(
                     yt_url,
                     quality_code,
                     start_sec,
