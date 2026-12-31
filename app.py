@@ -1,10 +1,13 @@
-"""YouTube ভিডিও ডাউনলোডার ও স্প্লিটার (Streamlit + yt-dlp + ffmpeg + Deno)।"""
+"""YouTube ভিডিও ডাউনলোডার ও স্প্লিটার (Background Process + Streamlit + yt-dlp + ffmpeg)।"""
 
 import io
+import json
 import os
 import re
+import signal
 import stat
 import subprocess
+import time
 import zipfile
 from pathlib import Path
 from urllib.parse import urlparse
@@ -18,6 +21,8 @@ COOKIES_FILE = WORKDIR / "yt_cookies.txt"
 DENO_BIN = WORKDIR / "deno"
 OUT_DIR = WORKDIR / "downloads"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
+STATE_FILE = WORKDIR / "dl_state.json"
+LOG_FILE = WORKDIR / "dl.log"
 
 QUALITIES = {
     "240p (সবচেয়ে ছোট ফাইল)": "240",
@@ -31,7 +36,6 @@ QUALITIES = {
 # ---------- helpers ----------
 
 def ensure_deno() -> Path:
-    """yt-dlp-এর YouTube JS challenge সলভ করার জন্য Deno বাইনারি নিশ্চিত করে।"""
     if DENO_BIN.exists():
         return DENO_BIN
     url = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip"
@@ -66,8 +70,74 @@ def safe_filename(name: str) -> str:
     return (cleaned[:60] or "youtube_video").strip()
 
 
+def read_state() -> dict:
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def running_pid():
+    pid = read_state().get("pid")
+    if not pid:
+        return None
+    try:
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        if done == pid:
+            return None
+    except (ChildProcessError, OSError):
+        pass
+    try:
+        pstat = Path(f"/proc/{pid}/stat").read_text()
+        if pstat.rsplit(")", 1)[-1].split()[0] == "Z":
+            return None
+    except Exception:
+        pass
+    try:
+        os.kill(pid, 0)
+        return pid
+    except (ProcessLookupError, PermissionError, OSError):
+        return None
+
+
+def stop_download():
+    pid = running_pid()
+    if not pid:
+        return
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except Exception:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+    time.sleep(0.5)
+    if running_pid():
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except Exception:
+            pass
+
+
+def clear_old_downloads():
+    for f in OUT_DIR.glob("*"):
+        try:
+            f.unlink()
+        except Exception:
+            pass
+
+
+def find_ready_file() -> Path | None:
+    files = [
+        p for p in OUT_DIR.glob("*")
+        if p.is_file() and not p.name.endswith((".part", ".ytdl", ".temp")) and p.stat().st_size > 10_000
+    ]
+    if not files:
+        return None
+    return max(files, key=lambda p: p.stat().st_mtime)
+
+
 def probe_youtube(url: str, cookies_path: Path | None = None) -> dict:
-    """ভিডিওর টাইটেল, ডিউরেশন ও থাম্বনেইল আনে।"""
     deno = ensure_deno()
     cmd = [
         "yt-dlp", "--no-playlist", "--force-ipv4",
@@ -99,15 +169,7 @@ def probe_youtube(url: str, cookies_path: Path | None = None) -> dict:
     return {"title": title, "duration": duration, "thumbnail": thumb}
 
 
-def clear_old_downloads():
-    for f in OUT_DIR.glob("*"):
-        try:
-            f.unlink()
-        except Exception:
-            pass
-
-
-def download_video(
+def start_background_download(
     url: str,
     quality_code: str,
     start_sec: float | None,
@@ -115,16 +177,17 @@ def download_video(
     title: str,
     part_tag: str,
     cookies_path: Path | None = None,
-) -> Path:
-    """নির্দিষ্ট কোয়ালিটি ও অংশ (পুরো/অর্ধেক/কাস্টম) ডাউনলোড করে ফাইল পাথ দেয়।"""
+):
+    if running_pid():
+        raise RuntimeError("একটি ডাউনলোড ইতিমধ্যে চলছে — আগে সেটি শেষ হতে দিন বা বাতিল করুন।")
+
     clear_old_downloads()
     deno = ensure_deno()
-
     base_name = f"{safe_filename(title)}_{part_tag}_{quality_code}"
     out_tmpl = str(OUT_DIR / f"{base_name}.%(ext)s")
 
     cmd = [
-        "yt-dlp", "--no-playlist", "--force-ipv4", "--no-progress",
+        "yt-dlp", "--no-playlist", "--force-ipv4", "--newline",
         "--js-runtimes", f"deno:{deno}",
         "--remote-components", "ejs:github",
         "-o", out_tmpl,
@@ -150,18 +213,13 @@ def download_video(
 
     cmd.append(url.strip())
 
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    if res.returncode != 0:
-        err = (res.stderr or res.stdout).strip().splitlines()
-        msg = "\n".join(err[-6:]) if err else "ডাউনলোড ব্যর্থ হয়েছে।"
-        raise RuntimeError(f"ডাউনলোড এরর:\n{msg}")
-
-    files = sorted(OUT_DIR.glob(f"{base_name}.*"), key=lambda p: p.stat().st_size, reverse=True)
-    if not files:
-        files = sorted(OUT_DIR.glob("*"), key=lambda p: p.stat().st_size, reverse=True)
-    if not files:
-        raise RuntimeError("ডাউনলোড ফাইল খুঁজে পাওয়া যায়নি।")
-    return files[0]
+    log = open(LOG_FILE, "wb")
+    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    STATE_FILE.write_text(json.dumps({
+        "pid": proc.pid,
+        "started_at": time.time(),
+        "label": f"{title[:45]} ({part_tag}, {quality_code})",
+    }), encoding="utf-8")
 
 
 # ---------- UI ----------
@@ -169,6 +227,44 @@ def download_video(
 st.set_page_config(page_title="YouTube ডাউনলোডার ও স্প্লিটার", page_icon="📥")
 st.title("📥 YouTube ডাউনলোডার (কোয়ালিটি + অর্ধেক কাটার সুবিধা)")
 st.caption("যেকোনো YouTube ভিডিও 240p–1080p বা MP3-তে পুরোটা অথবা ২ ভাগে ভাগ করে ডাউনলোড করুন।")
+
+pid = running_pid()
+state = read_state()
+
+if pid:
+    elapsed = int(time.time() - state.get("started_at", time.time()))
+    st.info(f"⏳ ব্যাকগ্রাউন্ডে ডাউনলোড ও প্রসেস চলছে: **{state.get('label', '')}** ({elapsed // 60} মি. {elapsed % 60} সে.)")
+    c1, c2 = st.columns(2)
+    if c1.button("↻ অবস্থা দেখুন", type="primary"):
+        st.rerun()
+    if c2.button("⏹ বাতিল করুন"):
+        stop_download()
+        st.rerun()
+
+    if LOG_FILE.exists() and LOG_FILE.stat().st_size:
+        tail = LOG_FILE.read_bytes()[-2000:].decode("utf-8", "replace")
+        st.code(tail)
+    st.stop()
+
+# তৈরি হওয়া ফাইল থাকলে সবার উপরে দেখাবে
+ready_file = find_ready_file()
+if ready_file:
+    size_mb = ready_file.stat().st_size / (1024 * 1024)
+    st.success(f"✅ ডাউনলোডের জন্য ফাইল তৈরি: `{ready_file.name}` ({size_mb:.1f} MB)")
+    mime = "audio/mpeg" if ready_file.suffix.lower() == ".mp3" else "video/mp4"
+    dl_col, del_col = st.columns([2, 1])
+    with open(ready_file, "rb") as f:
+        dl_col.download_button(
+            label=f"⬇️ ফোনে সেভ করুন ({size_mb:.1f} MB)",
+            data=f,
+            file_name=ready_file.name,
+            mime=mime,
+            type="primary",
+        )
+    if del_col.button("🗑️ ফাইল মুছুন"):
+        clear_old_downloads()
+        st.rerun()
+    st.markdown("---")
 
 with st.expander("YouTube Cookies (বট ব্লক বা 403 এরর এলে)"):
     raw_cookie = st.text_area(
@@ -208,7 +304,6 @@ if st.button("🔍 ভিডিও লোড করুন", type="primary") and 
                 info = probe_youtube(url, COOKIES_FILE if COOKIES_FILE.exists() else None)
             st.session_state["yt_url"] = url.strip()
             st.session_state["yt_info"] = info
-            st.session_state.pop("ready_file", None)
         except Exception as e:
             st.error(str(e))
 
@@ -252,38 +347,26 @@ if info and yt_url:
         end_sec = e_min * 60.0
         part_tag = f"{int(s_min)}m_to_{int(e_min)}m"
 
-    st.caption("নোট: ফ্রি সার্ভারে খুব বড় ফাইল (৪০০ MB+) ডাউনলোডে RAM লিমিট হতে পারে—বড় ভিডিও হলে ৩৬০p/৭২০p বা অর্ধেক করে ডাউনলোড করা সবচেয়ে নিরাপদ।")
-
     if st.button("⚙️ ডাউনলোডের জন্য ফাইল তৈরি করুন", type="primary"):
         if start_sec is not None and end_sec is not None and end_sec <= start_sec:
             st.error("শেষের সময় শুরুর সময়ের চেয়ে বড় হতে হবে।")
         else:
             try:
-                with st.spinner("ভিডিও প্রসেস ও ডাউনলোড হচ্ছে… বড় ভিডিও হলে একটু সময় লাগতে পারে।"):
-                    fpath = download_video(
-                        yt_url,
-                        quality_code,
-                        start_sec,
-                        end_sec,
-                        info["title"],
-                        part_tag,
-                        cookies_path=COOKIES_FILE if COOKIES_FILE.exists() else None,
-                    )
-                st.session_state["ready_file"] = str(fpath)
+                start_background_download(
+                    yt_url,
+                    quality_code,
+                    start_sec,
+                    end_sec,
+                    info["title"],
+                    part_tag,
+                    cookies_path=COOKIES_FILE if COOKIES_FILE.exists() else None,
+                )
+                time.sleep(1)
+                st.rerun()
             except Exception as e:
                 st.error(str(e))
 
-    ready_path = st.session_state.get("ready_file")
-    if ready_path and Path(ready_path).exists():
-        p = Path(ready_path)
-        size_mb = p.stat().st_size / (1024 * 1024)
-        st.success(f"✅ ফাইল তৈরি: `{p.name}` ({size_mb:.1f} MB)")
-        mime = "audio/mpeg" if p.suffix.lower() == ".mp3" else "video/mp4"
-        with open(p, "rb") as f:
-            st.download_button(
-                label=f"⬇️ ফোনে সেভ করুন ({size_mb:.1f} MB)",
-                data=f,
-                file_name=p.name,
-                mime=mime,
-                type="primary",
-            )
+if LOG_FILE.exists() and LOG_FILE.stat().st_size:
+    with st.expander("শেষ ডাউনলোড লগ দেখুন"):
+        tail = LOG_FILE.read_bytes()[-3000:].decode("utf-8", "replace")
+        st.code(tail)
